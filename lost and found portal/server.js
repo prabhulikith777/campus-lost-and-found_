@@ -9,14 +9,19 @@ const bcrypt = require('bcryptjs');
 const helmet = require('helmet');
 const multer = require('multer');
 const path = require('path');
-const fs = require('fs');
+const cloudinary = require('cloudinary').v2;
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
 const MONGODB_URI = process.env.MONGODB_URI;
 
-const uploadDir = path.join(__dirname, 'uploads');
-fs.mkdirSync(uploadDir, { recursive: true });
+// ================= CLOUDINARY CONFIGURATION =================
+
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET
+});
 
 // ================= DATABASE MODELS =================
 
@@ -112,11 +117,14 @@ function publicClaim(claim, itemName, claimantName, ownerId) {
 
 app.disable('x-powered-by');
 
+// Trust Render's HTTPS reverse proxy.
+app.set('trust proxy', 1);
+
 app.use(helmet({
   contentSecurityPolicy: {
     directives: {
       defaultSrc: ["'self'"],
-      imgSrc: ["'self'", 'data:'],
+      imgSrc: ["'self'", 'data:', 'https://res.cloudinary.com'],
       scriptSrc: ["'self'"],
       styleSrc: ["'self'", "'unsafe-inline'"],
       connectSrc: ["'self'"]
@@ -126,6 +134,15 @@ app.use(helmet({
 
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true }));
+
+// Prevent browser caching of API responses.
+app.use('/api', (req, res, next) => {
+  res.set(
+    'Cache-Control',
+    'no-store, no-cache, must-revalidate, private'
+  );
+  next();
+});
 
 const sessionSecret = process.env.SESSION_SECRET;
 
@@ -137,49 +154,68 @@ if (!MONGODB_URI) {
   throw new Error('MONGODB_URI is missing from your .env file.');
 }
 
+// ================= SESSION CONFIGURATION =================
+
 app.use(session({
   name: 'sai.sid',
+
   secret: sessionSecret,
+
   store: MongoStore.create({
     mongoUrl: MONGODB_URI,
     collectionName: 'sessions',
     ttl: 7 * 24 * 60 * 60
   }),
+
   resave: false,
   saveUninitialized: false,
+
   cookie: {
     httpOnly: true,
     sameSite: 'lax',
     secure: process.env.NODE_ENV === 'production',
-    maxAge: 7 * 24 * 60 * 60 * 1000
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+    path: '/'
   }
 }));
 
 app.use(express.static(path.join(__dirname, 'public')));
-app.use('/uploads', express.static(uploadDir));
 
 // ================= IMAGE UPLOAD =================
 
-const storage = multer.diskStorage({
-  destination: uploadDir,
-  filename: (_req, file, cb) => {
-    cb(
-      null,
-      `${Date.now()}-${Math.random().toString(36).slice(2)}${path.extname(file.originalname).toLowerCase()}`
-    );
-  }
-});
-
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 4 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if (/^image\/(jpeg|png|webp|gif)$/.test(file.mimetype)) {
       return cb(null, true);
     }
+
     cb(new Error('Only JPG, PNG, WEBP or GIF images are allowed.'));
   }
 });
+
+function uploadImageToCloudinary(fileBuffer) {
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      {
+        folder: 'campus-lost-and-found',
+        resource_type: 'image'
+      },
+      (error, result) => {
+        if (error) return reject(error);
+
+        if (!result?.secure_url) {
+          return reject(new Error('Cloudinary did not return an image URL.'));
+        }
+
+        resolve(result.secure_url);
+      }
+    );
+
+    stream.end(fileBuffer);
+  });
+}
 
 // ================= AUTHENTICATION =================
 
@@ -214,6 +250,7 @@ function admin(req, res, next) {
       error: 'Administrator access required.'
     });
   }
+
   next();
 }
 
@@ -273,6 +310,7 @@ app.post('/api/auth/register', async (req, res, next) => {
         error: 'An account with this email already exists.'
       });
     }
+
     next(error);
   }
 });
@@ -314,12 +352,26 @@ app.post('/api/auth/login', async (req, res, next) => {
   }
 });
 
-app.post('/api/auth/logout', (req, res) => {
-  req.session.destroy(() => {
-    res.clearCookie('sai.sid');
+// ================= LOGOUT =================
+
+app.post('/api/auth/logout', (req, res, next) => {
+  req.session.destroy(err => {
+    if (err) return next(err);
+
+    res.clearCookie('sai.sid', {
+      path: '/',
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: process.env.NODE_ENV === 'production'
+    });
+
+    res.set('Cache-Control', 'no-store');
+
     res.json({ ok: true });
   });
 });
+
+// ================= CURRENT USER =================
 
 app.get('/api/auth/me', async (req, res, next) => {
   try {
@@ -444,7 +496,9 @@ app.post('/api/items', auth, upload.single('image'), async (req, res, next) => {
       description: b.description.trim(),
       location: b.location.trim(),
       item_date: b.item_date,
-      image: req.file ? `/uploads/${req.file.filename}` : null
+      image: req.file
+        ? await uploadImageToCloudinary(req.file.buffer)
+        : null
     });
 
     const populated = await Item.findById(item._id)
@@ -607,6 +661,7 @@ app.post('/api/items/:id/claims', auth, async (req, res, next) => {
         error: 'You have already submitted a claim for this item.'
       });
     }
+
     next(error);
   }
 });
@@ -763,10 +818,18 @@ app.use((err, _req, res, _next) => {
     return res.status(400).json({ error: err.message });
   }
 
+  if (err.http_code || err.name === 'CloudinaryError') {
+    return res.status(502).json({
+      error: 'Image upload failed. Please check Cloudinary configuration and try again.'
+    });
+  }
+
   res.status(500).json({
     error: 'Unexpected server error. Check the server terminal for details.'
   });
 });
+
+// ================= FRONTEND ROUTE =================
 
 app.get('*', (_req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
@@ -775,6 +838,17 @@ app.get('*', (_req, res) => {
 // ================= START SERVER =================
 
 async function start() {
+  const cloudinaryConfigured =
+    process.env.CLOUDINARY_CLOUD_NAME &&
+    process.env.CLOUDINARY_API_KEY &&
+    process.env.CLOUDINARY_API_SECRET;
+
+  if (!cloudinaryConfigured) {
+    throw new Error(
+      'Cloudinary credentials are missing. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET.'
+    );
+  }
+
   await mongoose.connect(MONGODB_URI);
 
   console.log(

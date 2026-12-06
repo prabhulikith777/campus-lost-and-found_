@@ -1,4 +1,3 @@
-
 const $ = selector => document.querySelector(selector);
 
 let me = null;
@@ -20,6 +19,7 @@ const categoryIcons = {
 async function api(url, options = {}) {
   const res = await fetch(url, {
     credentials: 'same-origin',
+    cache: 'no-store',
     ...options,
     headers: {
       ...(options.body instanceof FormData
@@ -503,7 +503,6 @@ async function loadItems() {
                 src="${escapeHTML(item.image)}"
                 alt="${escapeHTML(item.name)}"
                 loading="lazy"
-                onerror="this.outerHTML='<div class=&quot;item-photo-placeholder&quot;>Photo unavailable</div>'"
               >
             `
             : `
@@ -563,6 +562,16 @@ async function loadItems() {
 
       </article>
     `).join('');
+
+    // Handle failed image loads without inline event handlers (CSP-safe).
+    document.querySelectorAll('.item-photo').forEach(img => {
+      img.addEventListener('error', () => {
+        const placeholder = document.createElement('div');
+        placeholder.className = 'item-photo-placeholder';
+        placeholder.textContent = 'Photo unavailable';
+        img.replaceWith(placeholder);
+      }, { once: true });
+    });
 
     $('#empty-state').classList.toggle(
       'hidden',
